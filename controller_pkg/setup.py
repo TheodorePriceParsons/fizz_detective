@@ -1,3 +1,4 @@
+import os
 from glob import glob
 from setuptools import setup
 
@@ -10,6 +11,7 @@ setup(
         ('share/ament_index/resource_index/packages', ['resource/' + pkg]),
         ('share/' + pkg, ['package.xml']),
         ('share/' + pkg + '/launch', glob('launch/*.py')),
+        (os.path.join('share', pkg, 'models'), glob('models/*.onnx')),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -17,6 +19,7 @@ setup(
         'time_trial = controller_pkg.time_trial:main',
         'il_logger = controller_pkg.il_logger:main',
         'driver = controller_pkg.driver:main',
+        'clue_node = controller_pkg.clue_node:main',
     ]},
 
 )
