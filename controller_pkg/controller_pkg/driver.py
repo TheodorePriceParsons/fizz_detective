@@ -3,8 +3,11 @@
 - Paved road: PID lane following.
 - Red crosswalk line: stop, wait for the pedestrian to finish crossing, go.
 - Dark object close ahead (the truck is mostly black): stop until it has moved out of the way.
+- After board 3: sidestep, wait at the T for the truck, scripted turn into the loop, then PID.
 - Purple line: move to the next section. Each section is 'pid' or 'teleop' (param `sections`).
 - 'teleop' sections: you drive, and every frame + your steering is saved to ~/il_data/<time>/.
+- Score tracker: sends 'team,password,0,NA' (start timer) 1 s after launch, and
+  'team,password,-1,NA' (stop timer) after run_time s if run_time > 0.
 
 Teleop MUST be remapped so it doesn't fight this node on /cmd_vel:
   ros2 run teleop_twist_keyboard teleop_twist_keyboard --ros-args -r cmd_vel:=/teleop_cmd
@@ -21,10 +24,12 @@ from geometry_msgs.msg import Twist
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from sensor_msgs.msg import Image
+from std_msgs.msg import String
 
 # OpenCV HSV ranges (H 0-180). Track texture: purple = RGB(255,0,255), red = RGB(244,0,0)
 PURPLE = [((140, 120, 80), (165, 255, 255))]
 RED = [((0, 120, 80), (8, 255, 255)), ((172, 120, 80), (180, 255, 255))]
+TRUCK_STATES = ('SHIFT', 'WAIT_TRUCK', 'T_TURN', 'FOLLOW_TRUCK')
 
 
 def colour_mask(hsv, ranges):
@@ -38,16 +43,28 @@ class Driver(Node):
     def __init__(self):
         super().__init__('driver', parameter_overrides=[Parameter('use_sim_time', value=True)])
         defaults = {
-            'speed': 0.3, 'kp': 1.2, 'kd': 0.4, 'max_turn': 1.5,   # PID
+            # score tracker
+            'team': 'TeamName', 'password': 'pass',
+            'run_time': 0.0,      # send the stop-timer message after this many s (0 = never; Ctrl+C also tries)
+            'speed': 0.3, 'kp': 1.2, 'kd': 0.6, 'max_turn': 1.5,   # PID
+            'fast_speed': 0.6,    # PID speed once the truck section is done (rest of the course)
+            # SAND: no road colour, the path is marked by two faint light lines. Steer to the middle of them.
+            'sand_speed': 0.3,
+            'sand_kp': 1.2, 'sand_kd': 0.6,
+            'sand_roi': 0.55,     # only look at lines below this fraction of the image height
+            'line_s_max': 60,     # line pixels: low saturation ...
+            'line_v_min': 180,    # ... and bright (sand is S 70-140, V 135-170 in the texture)
+            'line_min_area': 25,  # blobs smaller than this many pixels (of the 320x180 image) are sand specks, not lines
+            'sand_half': 0.35,    # if only ONE line is visible: keep it this far (fraction of image width) from the centre
             'sat_max': 40, 'val_min': 50, 'roi': 0.6,              # road mask (roi = top of the part of the image PID looks at; bigger = look closer)
             'lane_bias': 0.0,     # + = hold the robot right of the road centre (e.g. 0.15), - = left
             'strip': 0.85,        # line detection only looks below this fraction of the image height
             'line_frac': 0.05,    # fraction of that strip that must be line-coloured to count
-            'sections': ['pid', 'teleop'],  # mode before 1st purple line, after 1st, after 2nd, ...
+            'sections': ['pid', 'sand'],  # mode before 1st purple line, after 1st, ... ('pid', 'sand' or 'teleop')
             'start_section': 0,   # use this if you respawn further along the course
             'red_strip': 0.85,    # red crosswalk line is looked for below this fraction of the image (earlier than purple)
             'red_frac': 0.02,     # fraction of that strip that must be red to stop
-            'cross_speed': 0.8,  # speed while crossing the crosswalk after the pedestrian has passed
+            'cross_speed': 0.8,   # speed while crossing the crosswalk after the pedestrian has passed
             'approach_speed': 0.3,  # slow to this when red is in view (crosswalk coming) so the stop at the line is accurate
             'cross_time': 3.0,    # seconds to drive at cross_speed (no stopping) after 'go'
             'max_wait': 15.0,     # give up waiting for the pedestrian after this many seconds
@@ -74,9 +91,10 @@ class Driver(Node):
             'truck_wait_max': 25.0, # give up waiting for the truck after this (one truck lap is ~14 s)
             # SHIFT: sidestep right after board 3, before stopping to wait for the truck.
             # Turn out for shift_turn s, straight for shift_straight s, turn back for shift_turn s.
-            'shift_ang': 1.0,       # + = shift LEFT, - = shift RIGHT (0 = no shift)
-            'shift_turn': 0.5,
-            'shift_straight': 0.5,
+            # (Tried speeding these up x1.5: the robot skids more and hit board 3. Keep them slow.)
+            'shift_ang': -1.0,      # + = shift LEFT, - = shift RIGHT (0 = no shift)
+            'shift_turn': 0.7,
+            'shift_straight': 0.8,
             'shift_speed': 0.3,
             'shift_rot': 0.3,       # then spin in place this many seconds (+ = LEFT, - = right) to face the truck loop
             'rot_speed': 1.0,       #   spin rate (rad/s)
@@ -86,21 +104,18 @@ class Driver(Node):
             'avoid_gain': 1.2,      # extra turn rate (rad/s) away from the board
             'avoid_slow': 0.2,      # cap forward speed at this while avoiding
             'turn_speed': 0.3,      # scripted turn through the T: forward speed
-            'turn_straight': 0.5,   #   seconds straight ahead first (into the junction)
-            'turn_time': 1.5,       #   then seconds turning
+            'turn_straight': 2.8,   #   seconds straight ahead first (into the junction)
+            'turn_time': 1.5,       #   then seconds turning (only counts while actually turning)
             'turn_ang': 1.0,        #   turn rate (rad/s): + = LEFT, - = RIGHT
-            'follow_speed': 0.4,    # after the turn: PID steering, capped at this speed (truck does 0.5)
-            'follow_time': 25.0,    # fallback: give up looking for the exit after this many s of following
-            # EXIT: leave the truck loop. The exit branch opens on the LEFT: road appears in the front image's lower-left box.
-            'exit_min_time': 5.0,   # only look for the exit this many s after FOLLOW_TRUCK starts
-            'exit_road': 0.4,       # road must fill this fraction of that box
-            'exit_box': [0.55, 0.85, 0.0, 0.3],  # the box: top, bottom, left, right (fractions of the front image)
-            'exit_straight': 0.6,   # then seconds straight (front cam sees the opening early)
-            'exit_time': 1.5,       #   then seconds turning
-            'exit_ang': 1.0,        #   turn rate (rad/s): + = LEFT
-            'exit_speed': 0.3,
+            # Board-3 guard during the left turn: if the LEFT camera sees a lot of blue (board close on the left),
+            # stop turning and drive straight until it drops, then finish the turn. Value shown on the left tile.
+            'side_close': 0.08,     # blue fraction of the left image that counts as 'too close'
+            'turn_max': 8.0,        # safety: leave T_TURN after this many s no matter what
+            # After the T turn: PID, capped below the truck's speed, stopping if the truck is too close.
+            # After follow_time s it's plain PID (DRIVE) and the truck section is over. No scripted exit.
+            'follow_speed': 0.55,   # speed cap while following (truck does 0.5: stay FASTER or it rear-ends us)
+            'follow_time': 5.0,     # seconds of capped following before normal driving
             'truck_close': 0.8,     # stop if the truck's bottom edge is below this fraction of the image (too close)
-            'truck_lost': 1.5,      # truck out of sight this long (s) -> back to PID
         }
         for k, v in defaults.items():
             self.declare_parameter(k, v)
@@ -124,15 +139,19 @@ class Driver(Node):
         # one board counter per camera: [frames seen, frames not seen, currently visible]
         self.counters = {'front': [0, 0, False], 'left': [0, 0, False], 'right': [0, 0, False]}
         self.side_view = {'left': None, 'right': None}  # latest small side images for the debug window
+        self.side_blue = {'front': 0.0, 'left': 0.0, 'right': 0.0}  # latest blue fraction per camera
+        self.turn_last_t, self.turn_arc, self.guarding = 0.0, 0.0, False
         self.last_board_t, self.last_board_cam = -1e9, None
         self.truck_trigger_t, self.truck_done = None, False
-        self.truck_last_seen, self.truck_info = 0.0, ''
+        self.truck_info = ''
         self.truck_seen_t, self.turn_start, self.follow_start = None, 0.0, 0.0
         self.shift_start = 0.0
-        self.exit_start = 0.0
         self.writer, self.out, self.n = None, None, 0
 
         self.cmd = self.create_publisher(Twist, '/cmd_vel', 1)
+        self.score = self.create_publisher(String, '/score_tracker', 1)
+        self.t_launch, self.timer_started, self.timer_stopped = time.monotonic(), False, False
+        self.create_timer(0.2, self.score_timer)
         self.create_subscription(Twist, '/teleop_cmd', self.on_teleop, 1)
         self.create_subscription(Image, '/camera/image_raw', self.on_image, 1)
         # Side cameras (custom robot). Need the ros_gz_bridge command running for these topics.
@@ -159,6 +178,28 @@ class Driver(Node):
     def colour_frac(self, hsv, ranges, start):
         strip = hsv[int(hsv.shape[0] * start):]
         return cv2.countNonZero(colour_mask(strip, ranges)) / float(strip.shape[0] * strip.shape[1])
+
+    # ---------- score tracker timer ----------
+    def send_score(self, loc):
+        self.score.publish(String(data=f"{self.p('team')},{self.p('password')},{loc},NA"))
+
+    def score_timer(self):
+        """Start the competition timer 1 s after launch (publisher needs time to connect);
+        stop it after run_time s if run_time > 0."""
+        up = time.monotonic() - self.t_launch
+        if not self.timer_started and up > 1.0:
+            self.send_score(0)
+            self.timer_started = True
+            self.get_logger().info('score tracker: timer started')
+        rt = self.p('run_time')
+        if self.timer_started and not self.timer_stopped and rt > 0 and up > rt + 1.0:
+            self.stop_timer()
+
+    def stop_timer(self):
+        if self.timer_started and not self.timer_stopped:
+            self.send_score(-1)
+            self.timer_stopped = True
+            self.get_logger().info('score tracker: timer stopped')
 
     # ---------- main loop: one step per camera frame ----------
     def on_image(self, msg):
@@ -203,13 +244,14 @@ class Driver(Node):
             self.seen_motion, self.prev_gray, self.ped_x, self.ped_crossed = False, None, None, False
             self.get_logger().info('crosswalk: waiting for pedestrian')
 
-        # Vehicle close ahead (only while PID is driving, and not already waiting for the pedestrian).
-        vehicle = self.vehicle_ahead(hsv, frame) and not crossing and not near_cross
+        # Vehicle close ahead (only while PID is driving, not at the crosswalk, and not after the truck section:
+        # past the loop the dark trees ahead trip it and there is no vehicle left to stop for).
+        vehicle = self.vehicle_ahead(hsv, frame) and not crossing and not near_cross and not self.truck_done
         if self.state == 'DRIVE' and self.mode() == 'pid' and vehicle:
             self.state, self.veh_clear_since, self.veh_wait_start = 'WAIT_VEHICLE', None, t
             self.get_logger().info('vehicle ahead: stopping')
 
-        if self.state in ('SHIFT', 'WAIT_TRUCK', 'T_TURN', 'FOLLOW_TRUCK', 'EXIT'):
+        if self.state in TRUCK_STATES:
             tw = self.truck_step(hsv, frame, t)
         elif self.state == 'WAIT_VEHICLE':
             tw = Twist()
@@ -235,11 +277,13 @@ class Driver(Node):
                 tw.linear.x = self.p('cross_speed')
             elif near_cross and tw.linear.x > 0:  # crosswalk coming up: slow down before the red line
                 tw.linear.x = min(tw.linear.x, self.p('approach_speed'))
+        elif self.mode() == 'sand':
+            tw = self.sand_pid(hsv, frame)
         else:  # 'teleop': you drive, we record
             tw = self.teleop
             self.record(raw, tw)
 
-        if self.mode() == 'pid' and tw.linear.x > 0:
+        if self.mode() in ('pid', 'sand') and tw.linear.x > 0:
             tw = self.avoid_board(hsv, frame, tw)
         self.cmd.publish(tw)
         self.show(frame, purple, red)
@@ -264,12 +308,57 @@ class Driver(Node):
             cx = M['m10'] / M['m00']
             err = (cx - w / 2) / (w / 2) + self.p('lane_bias')  # -1 road is left ... +1 road is right
             turn = -(self.p('kp') * err + self.p('kd') * (err - self.prev_err))
-            tw.linear.x = self.p('speed')
+            tw.linear.x = self.p('fast_speed') if self.truck_done else self.p('speed')
             tw.angular.z = float(np.clip(turn, -self.p('max_turn'), self.p('max_turn')))
             self.prev_err = err
             cv2.circle(frame, (int(cx), (y0 + h) // 2), 6, (0, 0, 255), -1)
         else:  # lost the road: stop and turn toward where it was
             tw.angular.z = -0.5 * float(np.sign(self.prev_err) or 1.0)
+        return tw
+
+    def sand_pid(self, hsv, frame):
+        """Sand: the path is the same sand texture as everything around it, only marked by two faint
+        light lines. Find line pixels (low saturation + bright) in the lower image, take the left line
+        (pixels left of centre) and the right line (right of centre), steer to the middle between them.
+        Only one visible: hold it sand_half of the width away. None: keep turning the way we were."""
+        h, w = hsv.shape[:2]
+        y0 = int(h * self.p('sand_roi'))
+        sub = hsv[y0:]
+        mask = ((sub[..., 1] <= self.p('line_s_max')) & (sub[..., 2] >= self.p('line_v_min'))).astype(np.uint8) * 255
+        # The sand texture has bright specks too: keep only connected blobs big enough to be a line.
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        keep = np.zeros(n, bool)
+        keep[1:] = stats[1:, cv2.CC_STAT_AREA] >= self.p('line_min_area')
+        mask = (keep[labels] * 255).astype(np.uint8)
+        frame[y0:][mask > 0] = (255, 0, 255)  # debug: line pixels in magenta
+        ys, xs = np.nonzero(mask)
+        mid, min_px = w / 2.0, 0.002 * mask.size
+        left, right = xs[xs < mid], xs[xs >= mid]
+        xl = float(np.median(left)) if left.size > min_px else None
+        xr = float(np.median(right)) if right.size > min_px else None
+        half = self.p('sand_half') * w
+        if xl is not None and xr is not None:
+            target = (xl + xr) / 2.0
+        elif xl is not None:
+            target = xl + half
+        elif xr is not None:
+            target = xr - half
+        else:
+            target = None
+        tw = Twist()
+        if target is None:  # no lines: creep and keep turning the way we were
+            tw.linear.x = 0.1
+            tw.angular.z = -0.5 * float(np.sign(self.prev_err) or 1.0)
+            return tw
+        err = (target - mid) / mid
+        turn = -(self.p('sand_kp') * err + self.p('sand_kd') * (err - self.prev_err))
+        self.prev_err = err
+        tw.linear.x = self.p('sand_speed')
+        tw.angular.z = float(np.clip(turn, -self.p('max_turn'), self.p('max_turn')))
+        for x in (xl, xr):
+            if x is not None:
+                cv2.line(frame, (int(x), y0), (int(x), h), (0, 255, 255), 1)
+        cv2.circle(frame, (int(target), (y0 + h) // 2), 6, (0, 0, 255), -1)
         return tw
 
     def vehicle_ahead(self, hsv, frame):
@@ -294,8 +383,7 @@ class Driver(Node):
     def pedestrian_clear(self, frame, t):
         """Robot is stopped, so pixels that change between frames = the pedestrian moving.
         Wait until he has walked ACROSS in front of us (seen in the middle band), then go the
-        moment he leaves the middle on the far side. That starts the crossing with his whole
-        'walk to the side + 2 s pause + walk back' window ahead of us."""
+        moment he leaves the middle on the far side."""
         gray = cv2.GaussianBlur(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (5, 5), 0)
         h, w = gray.shape
         if self.prev_gray is not None:
@@ -324,8 +412,7 @@ class Driver(Node):
         else:
             self.ped_status = 'ped: side, passed' if self.ped_crossed else 'ped: side, waiting for him to cross'
 
-        waited = t - self.wait_start
-        if waited > self.p('max_wait'):
+        if t - self.wait_start > self.p('max_wait'):
             self.get_logger().warn('pedestrian wait timed out, going anyway')
             return True
         return self.ped_crossed and self.ped_x is not None and not middle
@@ -341,7 +428,8 @@ class Driver(Node):
         """Clue boards have a saturated blue frame. Count one each time a big blue patch
         has been in this camera's view (board_on+ frames) and then leaves it (5+ frames)."""
         blue = cv2.inRange(hsv, (105, 150, 50), (130, 255, 255))
-        now = cv2.countNonZero(blue) > self.p('board_frac') * blue.size
+        self.side_blue[cam] = cv2.countNonZero(blue) / float(blue.size)
+        now = self.side_blue[cam] > self.p('board_frac')
         c = self.counters[cam]
         c[0] = c[0] + 1 if now else 0
         c[1] = c[1] + 1 if not now else 0
@@ -360,7 +448,7 @@ class Driver(Node):
                 self.get_logger().info(f'passed clue board #{self.boards} ({cam} camera)')
 
     def avoid_board(self, hsv, frame, tw):
-        """Safety layer on top of EVERY driving state (PID, sidestep, T turn, follow, exit):
+        """Safety layer on top of EVERY driving state (PID, sidestep, T turn, follow):
         if a clue board's blue frame is big and low in the front view, steer away from it and slow down."""
         h, w = hsv.shape[:2]
         blue = cv2.inRange(hsv, (105, 150, 50), (130, 255, 255))
@@ -401,28 +489,14 @@ class Driver(Node):
         cv2.rectangle(frame, (x, y), (x + bw, y + bh), (255, 0, 255), 2)  # debug: truck box
         return best[:3]
 
-    def left_branch(self, hsv, frame):
-        """Fraction of the front image's lower-left box that is road (grey/white) = a road opening on the left."""
-        h, w = hsv.shape[:2]
-        t0, b0, l0, r0 = self.p('exit_box')
-        y1, y2, x1, x2 = int(t0 * h), int(b0 * h), int(l0 * w), int(r0 * w)
-        box = hsv[y1:y2, x1:x2]
-        v = box[..., 2]
-        road = (box[..., 1] <= self.p('sat_max')) & (((v >= self.p('val_min')) & (v <= self.p('road_v_max'))) | (v >= 200))
-        frac = float(np.count_nonzero(road)) / road.size
-        cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0) if frac > self.p('exit_road') else (0, 128, 255), 1)
-        return frac
-
     def truck_step(self, hsv, frame, t):
-        """WAIT_TRUCK: stand still at the T until the truck shows up, then give it truck_go_delay s.
+        """SHIFT: sidestep away from board 3, spin to face the loop.
+        WAIT_TRUCK: stand still at the T until the truck shows up, then give it truck_go_delay s.
         T_TURN: scripted turn through the junction (no camera steering, so no chasing the truck into the sign).
-        FOLLOW_TRUCK: normal PID steering, speed capped below the truck's, stop if it's too close.
-        EXIT: once road opens up on the left of the front image, scripted left turn out of the loop."""
+        FOLLOW_TRUCK: PID capped at follow_speed, stop if the truck is too close; after follow_time -> DRIVE."""
         h, w = hsv.shape[:2]
         truck = self.find_truck(hsv, frame)
         tw = Twist()
-        if truck is not None:
-            self.truck_last_seen = t
         if self.state == 'SHIFT':
             e, a = t - self.shift_start, self.p('shift_ang')
             t1, t2 = self.p('shift_turn'), self.p('shift_straight')
@@ -452,6 +526,7 @@ class Driver(Node):
                 self.truck_info = f'truck: seen, going in {self.p("truck_go_delay") - (t - self.truck_seen_t):.1f}s'
                 if t - self.truck_seen_t > self.p('truck_go_delay'):
                     self.state, self.turn_start = 'T_TURN', t
+                    self.turn_last_t, self.turn_arc, self.guarding = t, 0.0, False
                     self.get_logger().info('turning through the T')
             else:
                 self.truck_info = f'truck: waiting {t - self.wait_start:.0f}s'
@@ -461,43 +536,39 @@ class Driver(Node):
             return tw
         if self.state == 'T_TURN':
             e = t - self.turn_start
+            dt, self.turn_last_t = t - self.turn_last_t, t
+            close = self.side_blue['left'] > self.p('side_close')
             if e < self.p('turn_straight'):
                 tw.linear.x = self.p('turn_speed')
-            elif e < self.p('turn_straight') + self.p('turn_time'):
-                tw.linear.x, tw.angular.z = self.p('turn_speed'), float(self.p('turn_ang'))
+                self.truck_info = f'truck: T straight {e:.1f}s'
+            elif self.turn_arc < self.p('turn_time') and e < self.p('turn_max'):
+                tw.linear.x = self.p('turn_speed')
+                if close:            # board 3 right next to the left wheel: straighten out, turn later
+                    if not self.guarding:
+                        self.get_logger().info(f'board close on the left ({self.side_blue["left"] * 100:.0f}%): straightening')
+                    self.guarding = True
+                    self.truck_info = 'truck: T turn PAUSED (board close)'
+                else:
+                    self.guarding = False
+                    tw.angular.z = float(self.p('turn_ang'))
+                    self.turn_arc += dt   # only real turning counts toward turn_time
+                    self.truck_info = f'truck: T turning {self.turn_arc:.1f}/{self.p("turn_time"):.1f}s'
             else:
                 self.state, self.follow_start = 'FOLLOW_TRUCK', t
                 self.get_logger().info('turn done: following truck with PID')
-            self.truck_info = f'truck: scripted turn {e:.1f}s'
-            return tw
-        if self.state == 'EXIT':
-            e = t - self.exit_start
-            if e < self.p('exit_straight'):
-                tw.linear.x = self.p('exit_speed')
-            elif e < self.p('exit_straight') + self.p('exit_time'):
-                tw.linear.x, tw.angular.z = self.p('exit_speed'), float(self.p('exit_ang'))
-            else:
-                self.state, self.truck_done = 'DRIVE', True
-                self.get_logger().info('out of the loop: normal driving')
-            self.truck_info = f'exit turn {e:.1f}s'
             return tw
         # FOLLOW_TRUCK
         followed = t - self.follow_start
-        branch = self.left_branch(hsv, frame)
-        if followed > self.p('exit_min_time') and branch > self.p('exit_road'):
-            self.state, self.exit_start = 'EXIT', t
-            self.get_logger().info(f'road opening on the left ({branch * 100:.0f}%): turning out of the loop')
-            return tw
         if followed > self.p('follow_time'):
             self.state, self.truck_done = 'DRIVE', True
-            self.get_logger().info('truck section done: normal driving')
+            self.get_logger().info('truck section done: normal PID driving')
             return self.pid(hsv, frame)
         if truck is not None and truck[1] > self.p('truck_close') * h:
             self.truck_info = 'truck: TOO CLOSE'
             return tw
         tw = self.pid(hsv, frame)
         tw.linear.x = min(tw.linear.x, self.p('follow_speed'))
-        self.truck_info = f'truck: following (PID) | left road {branch * 100:.0f}%' + (' armed' if followed > self.p('exit_min_time') else '')
+        self.truck_info = f'truck: following (PID) {followed:.1f}s'
         return tw
 
     def record(self, raw, tw):
@@ -527,7 +598,7 @@ class Driver(Node):
         label += f' | boards {self.boards}'
         if self.state == 'WAIT_PED':
             label += ' | ' + self.ped_status
-        if self.state in ('SHIFT', 'WAIT_TRUCK', 'T_TURN', 'FOLLOW_TRUCK', 'EXIT'):
+        if self.state in TRUCK_STATES:
             label += ' | ' + self.truck_info
         if self.writer is not None and self.mode() == 'teleop':
             label += f' | REC {self.n}'
@@ -540,6 +611,7 @@ class Driver(Node):
                 tile = np.zeros((180, 320, 3), np.uint8) if img is None else img.copy()
                 seen = self.counters[side][2]
                 txt = f'{side}: ' + ('no image (bridge running?)' if img is None else ('BOARD' if seen else '-'))
+                txt += f' blue {self.side_blue[side] * 100:.1f}%'
                 cv2.putText(tile, txt, (5, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0) if seen else (0, 255, 255), 1)
                 tiles.append(tile)
             view = np.vstack([view, np.hstack(tiles)])
@@ -555,5 +627,16 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        try:
+            node.stop_timer()   # best effort: may not get out if ROS is already shutting down
+        except Exception:
+            pass
         if node.writer is not None:
             node.file.close()
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()
