@@ -49,20 +49,23 @@ class Driver(Node):
             'speed': 0.8, 'kp': 1.2, 'kd': 0.7, 'max_turn': 1.5,   # PID
             'fast_speed': 0.8,    # PID speed once the truck section is done (rest of the course)
             # SAND: no road colour, the path is marked by two faint light lines (see sand_pid).
-            'sand_speed': 0.3,      # tested in a texture sim: 0.3 works, 0.2 and 0.4 did not
+            'sand_speed': 0.5,      # tested in a texture sim: 0.3 works, 0.2 and 0.4 did not
             'sand_kp': 1.0, 'sand_kd': 0.6,
-            'sand_look': 0.35,      # aim at the path centre this far ahead (m). Bigger = smoother but cuts corners
+            'sand_look': 0.30,      # aim at the path centre this far ahead (m). Bigger = smoother but cuts corners
             'sand_width': 0.36,     # distance between the two sand lines (m), from the world texture
-            'sand_far': 1.1,        # ignore line pixels further ahead than this (m)
-            'sand_sat_max': 75,     # line pixels: saturation at most this (lines are whitish, sand is saturated)
-            'sand_v_min': 60,       # ... and not dark
+            'sand_far': 1.5,        # ignore line pixels further ahead than this (m)
+            'sand_height_vertical_max': 0.65,  # ignore line pixels that are higher than this (m) in the image (e.g. the horizon)
+            'sand_sat_max': 80,     # line pixels: saturation at most this (lines are whitish, sand is saturated)
+            'sand_v_min': 45,       # ... and not dark
             'sand_b_min': 105,      # ... and blue channel at least this (teammate: lines > 105, grass/sand < 100)
-            'sand_bottom': 0.85,    # ignore the image below this fraction of its height (robot's own body shows there)
-            'sand_min_area': 8,     # blobs smaller than this (px of the 320x180 image) are sand specks
-            'sand_min_len': 20,     # ... and blobs must be at least this long (px)
-            'sand_max_run': 0.12,   # a line piece wider than this (m) in one slice = running ACROSS the view: skipped
-            'sand_outlier': 0.08,   # drop slices more than this (m) off the centre-line fit
+            'sand_bottom': 0.98,    # ignore the image below this fraction of its height (robot's own body shows there)
+            'sand_min_area': 25,     # blobs smaller than this (px of the 320x180 image) are sand specks
+            'sand_min_len': 30,     # ... and blobs must be at least this long (px)
+            'sand_max_run': 0.15,   # a line piece wider than this (m) in one slice = running ACROSS the view: skipped
+            'sand_outlier': 0.12,   # drop slices more than this (m) off the centre-line fit
             'sand_lost': 0.7,       # s to keep the last steering when the lines vanish
+            'sand_max_thick': 15,   # px (in the 320x180 image): grey regions thicker than this are not lines
+            'sand_pid_bias': -0.10,  # + = hold the robot right of the path centre (e.g. 0.15), - = left
             'cam_fov': 120.0,       # FRONT camera horizontal FOV (deg) - must match the xacro
             'cam_aspect': 480 / 720,  # front camera image height / width in the xacro (720x480)
             'cam_h': 0.09,          # front camera height above the ground (m)
@@ -71,7 +74,8 @@ class Driver(Node):
             'roi_bottom': 0.7,    # bottom of the PID strip (fraction of image height). 1.0 = bottom of the image
             'lane_bias': -0.05,     # + = hold the robot right of the road centre (e.g. 0.15), - = left
             'strip': 0.85,        # line detection only looks below this fraction of the image height
-            'line_frac': 0.05,    # fraction of that strip that must be line-coloured to count
+            'purple_strip': 0.5,  # purple line is looked for below this fraction of the image (earlier than red)
+            'line_frac': 0.02,    # fraction of that strip that must be line-coloured to count
             'sections': ['pid', 'sand'],  # mode before 1st purple line, after 1st, ... ('pid', 'sand' or 'teleop')
             'start_section': 0,   # use this if you respawn further along the course
             'red_strip': 0.85,    # red crosswalk line is looked for below this fraction of the image (earlier than purple)
@@ -89,8 +93,8 @@ class Driver(Node):
             'veh_max_wait': 10.0, # never sit in WAIT_VEHICLE longer than this
             # pedestrian (robot is stopped at the crosswalk, so moving pixels = pedestrian)
             'ped_min_area': 0.0007,  # moving blob must cover this fraction of the image to count as the pedestrian
-            'ped_center': 0.25,      # where 'in front of the robot' is, as a fraction of image width (0 = left edge, 0.5 = centre)
-            'ped_side': 0.1,        # 'middle' band half-width (fraction of image width): inside = in front of the robot
+            'ped_center': 0.27,      # where 'in front of the robot' is, as a fraction of image width (0 = left edge, 0.5 = centre)
+            'ped_side': 0.12,        # 'middle' band half-width (fraction of image width): inside = in front of the robot
             # clue boards (blue frame) as landmarks
             'board_frac': 0.03,     # blue must cover this fraction of a SIDE camera image for a board to count as 'passing'
             'side_cams': True,      # count boards with the left/right cameras (False = old front-camera counting)
@@ -100,7 +104,7 @@ class Driver(Node):
             # truck: wait at the T junction, then follow it
             'truck_after_board': 3, # start waiting for the truck once this many boards have gone by (0 = never)
             'truck_delay': 0.5,     # seconds of PID after that board before stopping (creep up to the T)
-            'truck_wait_max': 25.0, # give up waiting for the truck after this (one truck lap is ~14 s)
+            'truck_wait_max': 16.0, # give up waiting for the truck after this (one truck lap is ~14 s)
             # SHIFT: sidestep right after board 3, before stopping to wait for the truck.
             # Turn out for shift_turn s, straight for shift_straight s, turn back for shift_turn s.
             # (Tried speeding these up x1.5: the robot skids more and hit board 3. Keep them slow.)
@@ -221,7 +225,7 @@ class Driver(Node):
         self.clean = frame.copy()
 
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-        purple = self.colour_frac(hsv, PURPLE, self.p('strip')) > self.p('line_frac')
+        purple = self.colour_frac(hsv, PURPLE, self.p('purple_strip')) > self.p('line_frac')
         self.red_frac = self.colour_frac(hsv, RED, self.p('red_strip'))
         red = self.red_frac > self.p('red_frac')
         crossing = t < self.ignore_red_until  # just got the go-ahead at the crosswalk
@@ -352,11 +356,20 @@ class Driver(Node):
         fx = (w / 2.0) / np.tan(np.radians(self.p('cam_fov')) / 2.0)
         fy = (h / 2.0) / (self.p('cam_aspect') * np.tan(np.radians(self.p('cam_fov')) / 2.0))
         horizon = h / 2.0 - fy * np.tan(np.radians(self.p('cam_pitch')))  # image row of the horizon
-        y0 = min(max(int(horizon + fy * self.p('cam_h') / self.p('sand_far')), 0), h - 1)  # rows nearer than sand_far
+        y0 = int(h * self.p('sand_height_vertical_max')) #min(max(int(horizon + fy * self.p('cam_h') / self.p('sand_far')), 0), h - 1)  # rows nearer than sand_far
         y1 = max(int(h * self.p('sand_bottom')), y0 + 1)  # below this the camera sees the robot's own body
-        sat = cv2.blur(hsv[y0:y1, :, 1], (5, 5))
+        sat = cv2.blur(hsv[y0:y1, :, 1], (2, 2))
         mask = ((sat <= self.p('sand_sat_max')) & (hsv[y0:y1, :, 2] >= self.p('sand_v_min'))
                 & (self.clean[y0:y1, :, 0] >= self.p('sand_b_min'))).astype(np.uint8)  # lines: whitish AND blue >= 105
+
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))   # heal speckled patches into one solid blob
+        k = int(self.p('sand_max_thick'))
+        if k > 0:
+            el = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+            patch = cv2.morphologyEx(mask, cv2.MORPH_OPEN, el)                       # survives only where the grey is >= k px thick
+            mask[cv2.dilate(patch, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k + 4, k + 4))) > 0] = 0
+                
+        
         n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
         good = ((stats[:, cv2.CC_STAT_AREA] >= self.p('sand_min_area'))
                 & (np.maximum(stats[:, cv2.CC_STAT_WIDTH], stats[:, cv2.CC_STAT_HEIGHT]) >= self.p('sand_min_len')))
@@ -410,7 +423,7 @@ class Driver(Node):
                 fs, cs = fs[ok], cs[ok]
             self.sand_fit, self.sand_seen_t = (float(a), float(b)), now
             L, v = self.p('sand_look'), self.p('sand_speed')
-            y = a + b * L                                   # path centre sand_look m ahead (m to the left)
+            y = a + b * L + self.p('sand_pid_bias')            # path centre sand_look m ahead (m to the left)
             tw.linear.x = v
             tw.angular.z = float(np.clip(self.p('sand_kp') * 2.0 * v * y / (L * L), -self.p('max_turn'), self.p('max_turn')))
             self.sand_last_turn = tw.angular.z
