@@ -47,8 +47,8 @@ class Driver(Node):
             # score tracker
             'team': 'TeamName', 'password': 'pass',
             'run_time': 0.0,      # send the stop-timer message after this many s (0 = never; Ctrl+C also tries)
-            'speed': 0.5, 'kp': 1.2, 'kd': 0.6, 'max_turn': 1.5,   # PID
-            'fast_speed': 0.6,    # PID speed once the truck section is done (rest of the course)
+            'speed': 0.8, 'kp': 1.2, 'kd': 0.6, 'max_turn': 1.5,   # PID
+            'fast_speed': 0.8,    # PID speed once the truck section is done (rest of the course)
             # SAND: no road colour, the path is marked by two faint light lines. Steer to the middle of them.
             'sand_speed': 0.3,
             'sand_kp': 1.2, 'sand_kd': 0.6,
@@ -63,7 +63,8 @@ class Driver(Node):
             'line_min_blue':108,
             'line_min_area': 25,  # blobs smaller than this many pixels (of the 320x180 image) are sand specks, not lines
             'sand_half': 0.35,    # if only ONE line is visible: keep it this far (fraction of image width) from the centre
-            'sat_max': 40, 'val_min': 50, 'roi': 0.6,              # road mask (roi = top of the part of the image PID looks at; bigger = look closer)
+            'sat_max': 40, 'val_min': 50, 'roi': 0.5,              # road mask (roi = top of the part of the image PID looks at; bigger = look closer)
+            'roi_bottom': 0.7,    # bottom of the PID strip (fraction of image height). 1.0 = bottom of the image
             'lane_bias': 0.0,     # + = hold the robot right of the road centre (e.g. 0.15), - = left
             'strip': 0.85,        # line detection only looks below this fraction of the image height
             'line_frac': 0.05,    # fraction of that strip that must be line-coloured to count
@@ -301,15 +302,23 @@ class Driver(Node):
     def pid(self, hsv, frame):
         h, w = hsv.shape[:2]
         y0 = int(h * self.p('roi'))
+        y1 = int(h * self.p('roi_bottom'))
         # road (grey) + white lines have ~zero saturation; grass and sand are saturated
         # Brighter greys (~150, e.g. car paint) are excluded so parked/moving cars don't look like road.
-        sub = hsv[y0:]
+        sub = hsv[y0:y1]
         low_sat = sub[..., 1] <= self.p('sat_max')
         v = sub[..., 2]
         road = (v >= self.p('val_min')) & (v <= self.p('road_v_max'))
         mask = ((low_sat & (road | (v >= 200))) * 255).astype(np.uint8)
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-        frame[y0:][mask > 0] = (0.5 * frame[y0:][mask > 0] + (0, 127, 0)).astype(np.uint8)
+        
+        # keep only the largest connected patch of road
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        if n > 1:  # label 0 is the background, so n == 1 means nothing was found
+            biggest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+            mask = ((labels == biggest) * 255).astype(np.uint8)
+                
+        frame[y0:y1][mask > 0] = (0.5 * frame[y0:y1][mask > 0] + (0, 127, 0)).astype(np.uint8)
 
         tw = Twist()
         if cv2.countNonZero(mask) > 0.05 * mask.size:
@@ -320,7 +329,7 @@ class Driver(Node):
             tw.linear.x = self.p('fast_speed') if self.truck_done else self.p('speed')
             tw.angular.z = float(np.clip(turn, -self.p('max_turn'), self.p('max_turn')))
             self.prev_err = err
-            cv2.circle(frame, (int(cx), (y0 + h) // 2), 6, (0, 0, 255), -1)
+            cv2.circle(frame, (int(cx), (y0 + y1) // 2), 6, (0, 0, 255), -1)
         else:  # lost the road: stop and turn toward where it was
             tw.angular.z = -0.5 * float(np.sign(self.prev_err) or 1.0)
         return tw
