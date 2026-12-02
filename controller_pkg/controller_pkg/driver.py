@@ -93,8 +93,17 @@ class Driver(Node):
             'veh_max_wait': 10.0, # never sit in WAIT_VEHICLE longer than this
             # pedestrian (robot is stopped at the crosswalk, so moving pixels = pedestrian)
             'ped_min_area': 0.0007,  # moving blob must cover this fraction of the image to count as the pedestrian
-            'ped_center': 0.27,      # where 'in front of the robot' is, as a fraction of image width (0 = left edge, 0.5 = centre)
-            'ped_side': 0.12,        # 'middle' band half-width (fraction of image width): inside = in front of the robot
+            'ped_center': 0.29,      # where 'in front of the robot' is, as a fraction of image width (0 = left edge, 0.5 = centre)
+            'ped_side': 0.15,        # 'middle' band half-width (fraction of image width): inside = in front of the robot
+            'ped_diff': 25,            # crosswalk: a pixel counts as 'moving' if it changes by more than this (grey levels)
+
+            # Baby Yoda wait (same meaning as the crosswalk ones, but tuned separately)
+            'yoda_ped_min_area': 0.0005,  # smallest moving blob that counts (fraction of the image); he is small, so lower than the crosswalk's 0.002
+            'yoda_ped_center': 0.5,      # where 'in front of the robot' is (0 = left edge, 1 = right edge)
+            'yoda_ped_side': 0.2,        # half-width of the middle band (fraction of the image width)
+            'yoda_max_wait': 35.0,       # give up waiting and go after this many seconds
+            'yoda_ped_diff': 25,         # a pixel counts as 'moving' if it changes by more than this
+
             # clue boards (blue frame) as landmarks
             'board_frac': 0.03,     # blue must cover this fraction of a SIDE camera image for a board to count as 'passing'
             'side_cams': True,      # count boards with the left/right cameras (False = old front-camera counting)
@@ -136,11 +145,11 @@ class Driver(Node):
             # BABY YODA sequence: purple line seen in 'sand' mode -> stop, wait for the pedestrian, turn left theta1,
             # drive v1 for t1, turn left theta2, drive v2 for t2, stop. Open loop (no odometry is allowed): turns are timed.
             'yoda_enable': True,
-            'yoda_theta1': 45.0,       # deg, first left turn
-            'yoda_v1': 0.3, 'yoda_t1': 2.0,
-            'yoda_theta2': 45.0,       # deg, second left turn
-            'yoda_v2': 0.3, 'yoda_t2': 2.0,
-            'yoda_ang': 1.0,           # turn rate (rad/s) for both turns
+            'yoda_theta1': 15.0,       # deg, first left turn
+            'yoda_v1': 0.7, 'yoda_t1': 5.0,
+            'yoda_theta2': 65.0,       # deg, second left turn
+            'yoda_v2': 0.7, 'yoda_t2': 7.0,
+            'yoda_ang': 1.5,           # turn rate (rad/s) for both turns
             'yoda_turn_scale': 1.0,    # multiplies the turn times: calibrate here (>1 = turns more)
                     
         }
@@ -490,26 +499,30 @@ class Driver(Node):
         tall = stats[i, cv2.CC_STAT_HEIGHT] > self.p('veh_min_h') * dark.shape[0]
         return bool(big and tall)
 
-    def pedestrian_clear(self, frame, t):
+    def pedestrian_clear(self, frame, t, yoda=False):
         """Robot is stopped, so pixels that change between frames = the pedestrian moving.
         Wait until he has walked ACROSS in front of us (seen in the middle band), then go the
-        moment he leaves the middle on the far side."""
+        moment he leaves the middle on the far side.
+        yoda=False uses the crosswalk parameters (ped_*, max_wait); yoda=True uses the yoda_ ones."""
+        pre = 'yoda_' if yoda else ''
+        q = lambda name: self.p(pre + name)
+
         gray = cv2.GaussianBlur(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (5, 5), 0)
         h, w = gray.shape
         if self.prev_gray is not None:
-            motion = (cv2.absdiff(gray, self.prev_gray) > 25).astype(np.uint8)
+            motion = (cv2.absdiff(gray, self.prev_gray) > q('ped_diff')).astype(np.uint8)
             motion = cv2.morphologyEx(motion, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
             n, labels, stats, cents = cv2.connectedComponentsWithStats(motion, connectivity=8)
             if n > 1:
                 i = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-                if stats[i, cv2.CC_STAT_AREA] > self.p('ped_min_area') * motion.size:
+                if stats[i, cv2.CC_STAT_AREA] > q('ped_min_area') * motion.size:
                     self.seen_motion, self.last_motion, self.ped_x = True, t, float(cents[i][0])
                     x, y, bw, bh = (int(v) for v in stats[i, :4])
                     cv2.rectangle(frame, (x, y), (x + bw, y + bh), (255, 0, 255), 2)  # debug: pedestrian box
         self.prev_gray = gray
 
-        band = self.p('ped_side') * w
-        mid = self.p('ped_center') * w
+        band = q('ped_side') * w
+        mid = q('ped_center') * w
         middle = self.ped_x is not None and abs(self.ped_x - mid) <= band
         if middle:
             self.ped_crossed = True  # he is walking in front of us right now
@@ -522,11 +535,10 @@ class Driver(Node):
         else:
             self.ped_status = 'ped: side, passed' if self.ped_crossed else 'ped: side, waiting for him to cross'
 
-        if t - self.wait_start > self.p('max_wait'):
+        if t - self.wait_start > q('max_wait'):
             self.get_logger().warn('pedestrian wait timed out, going anyway')
             return True
         return self.ped_crossed and self.ped_x is not None and not middle
-
     def sim_now(self):
         """Sim time in s. Commanded speeds act in sim time, so timed moves use this, not wall time."""
         s = self.get_clock().now().nanoseconds * 1e-9
@@ -543,7 +555,7 @@ class Driver(Node):
         if self.state == 'YODA_END':
             return tw                                       # stopped for good
         if self.state == 'YODA_WAIT':
-            if self.pedestrian_clear(frame, t):
+            if self.pedestrian_clear(frame, t, True):
                 self.yoda_next('YODA_TURN1')
             return tw
         ang = max(abs(self.p('yoda_ang')), 1e-3)
