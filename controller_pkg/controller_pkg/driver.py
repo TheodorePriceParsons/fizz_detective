@@ -30,7 +30,7 @@ from std_msgs.msg import String
 PURPLE = [((140, 120, 80), (165, 255, 255))]
 RED = [((0, 120, 80), (8, 255, 255)), ((172, 120, 80), (180, 255, 255))]
 TRUCK_STATES = ('SHIFT', 'WAIT_TRUCK', 'T_TURN', 'FOLLOW_TRUCK')
-
+YODA_STATES = ('YODA_WAIT', 'YODA_TURN1', 'YODA_GO1', 'YODA_TURN2', 'YODA_GO2', 'YODA_END')
 
 def colour_mask(hsv, ranges):
     m = np.zeros(hsv.shape[:2], np.uint8)
@@ -76,7 +76,7 @@ class Driver(Node):
             'strip': 0.85,        # line detection only looks below this fraction of the image height
             'purple_strip': 0.5,  # purple line is looked for below this fraction of the image (earlier than red)
             'line_frac': 0.02,    # fraction of that strip that must be line-coloured to count
-            'sections': ['pid', 'sand'],  # mode before 1st purple line, after 1st, ... ('pid', 'sand' or 'teleop')
+            'sections': ['pid', 'sand', 'yoda'],  # mode before 1st purple line, after 1st, ... ('pid', 'sand' or 'teleop')
             'start_section': 0,   # use this if you respawn further along the course
             'red_strip': 0.85,    # red crosswalk line is looked for below this fraction of the image (earlier than purple)
             'red_frac': 0.02,     # fraction of that strip that must be red to stop
@@ -132,7 +132,19 @@ class Driver(Node):
             'follow_speed': 0.55,   # speed cap while following (truck does 0.5: stay FASTER or it rear-ends us)
             'follow_time': 5.0,     # seconds of capped following before normal driving
             'truck_close': 0.8,     # stop if the truck's bottom edge is below this fraction of the image (too close)
+
+            # BABY YODA sequence: purple line seen in 'sand' mode -> stop, wait for the pedestrian, turn left theta1,
+            # drive v1 for t1, turn left theta2, drive v2 for t2, stop. Open loop (no odometry is allowed): turns are timed.
+            'yoda_enable': True,
+            'yoda_theta1': 45.0,       # deg, first left turn
+            'yoda_v1': 0.3, 'yoda_t1': 2.0,
+            'yoda_theta2': 45.0,       # deg, second left turn
+            'yoda_v2': 0.3, 'yoda_t2': 2.0,
+            'yoda_ang': 1.0,           # turn rate (rad/s) for both turns
+            'yoda_turn_scale': 1.0,    # multiplies the turn times: calibrate here (>1 = turns more)
+                    
         }
+
         for k, v in defaults.items():
             self.declare_parameter(k, v)
 
@@ -163,6 +175,8 @@ class Driver(Node):
         self.truck_seen_t, self.turn_start, self.follow_start = None, 0.0, 0.0
         self.shift_start = 0.0
         self.writer, self.out, self.n = None, None, 0
+
+        self.yoda_done, self.yoda_t0 = False, 0.0
 
         self.cmd = self.create_publisher(Twist, '/cmd_vel', 1)
         self.score = self.create_publisher(String, '/score_tracker', 1)
@@ -244,6 +258,22 @@ class Driver(Node):
         if not self.p('side_cams'):
             self.count_boards(hsv, 'front')
 
+        purple_hit = False
+        if t > self.ignore_purple_until:
+            self.purple_frames = self.purple_frames + 1 if purple else 0
+            if self.purple_frames >= 3:
+                purple_hit = self.mode() == 'sand'      # purple line seen WHILE already in sand mode
+                self.section += 1
+                self.purple_frames, self.ignore_purple_until = 0, t + 3.0
+                self.get_logger().info(f'purple line -> section {self.section}: {self.mode()}')
+
+        if self.mode() == 'yoda' and self.p('yoda_enable') and not self.yoda_done and self.state == 'DRIVE':
+            self.yoda_done = True
+            self.state, self.wait_start = 'YODA_WAIT', t
+            self.last_motion = t
+            self.seen_motion, self.prev_gray, self.ped_x, self.ped_crossed = False, None, None, False
+            self.get_logger().info('purple line in sand: stopping for Baby Yoda')
+
         # Truck: after board N, creep for truck_delay s, then stop at the T and wait for the truck.
         if (not self.truck_done and self.truck_trigger_t is None and self.p('truck_after_board') > 0
                 and self.boards >= self.p('truck_after_board')):
@@ -289,6 +319,8 @@ class Driver(Node):
                 self.state = 'DRIVE'
                 self.ignore_red_until = t + self.p('cross_time')  # drive over both red lines without stopping
                 self.get_logger().info('crosswalk clear: go')
+        elif self.state in YODA_STATES:
+            tw = self.yoda_step(frame, t)
         elif self.mode() == 'pid':
             tw = self.pid(hsv, frame)
             if crossing and tw.linear.x > 0:
@@ -301,8 +333,8 @@ class Driver(Node):
             tw = self.teleop
             self.record(raw, tw)
 
-        if self.mode() in ('pid', 'sand') and tw.linear.x > 0:
-            tw = self.avoid_board(hsv, frame, tw)
+        if self.mode() in ('pid', 'sand') and tw.linear.x > 0 and self.state not in YODA_STATES:
+             tw = self.avoid_board(hsv, frame, tw)
         self.cmd.publish(tw)
         self.show(frame, purple, red)
 
@@ -495,6 +527,41 @@ class Driver(Node):
             return True
         return self.ped_crossed and self.ped_x is not None and not middle
 
+    def sim_now(self):
+        """Sim time in s. Commanded speeds act in sim time, so timed moves use this, not wall time."""
+        s = self.get_clock().now().nanoseconds * 1e-9
+        return s if s > 0 else time.monotonic()
+
+    def yoda_next(self, state):
+        self.state, self.yoda_t0 = state, self.sim_now()
+        self.get_logger().info(f'baby yoda sequence: {state}')
+
+    def yoda_step(self, frame, t):
+        """Stop, wait for the pedestrian to cross, turn left theta1, drive v1 for t1,
+        turn left theta2, drive v2 for t2, stop."""
+        tw = Twist()
+        if self.state == 'YODA_END':
+            return tw                                       # stopped for good
+        if self.state == 'YODA_WAIT':
+            if self.pedestrian_clear(frame, t):
+                self.yoda_next('YODA_TURN1')
+            return tw
+        ang = max(abs(self.p('yoda_ang')), 1e-3)
+        turn1 = np.radians(self.p('yoda_theta1')) / ang * self.p('yoda_turn_scale')
+        turn2 = np.radians(self.p('yoda_theta2')) / ang * self.p('yoda_turn_scale')
+        plan = {  # state: (duration s, forward m/s, turn rad/s (+ = left), next state)
+            'YODA_TURN1': (turn1, 0.0, ang, 'YODA_GO1'),
+            'YODA_GO1': (self.p('yoda_t1'), self.p('yoda_v1'), 0.0, 'YODA_TURN2'),
+            'YODA_TURN2': (turn2, 0.0, ang, 'YODA_GO2'),
+            'YODA_GO2': (self.p('yoda_t2'), self.p('yoda_v2'), 0.0, 'YODA_END'),
+        }
+        dur, vx, wz, nxt = plan[self.state]
+        if self.sim_now() - self.yoda_t0 >= dur:
+            self.yoda_next(nxt)
+            return self.yoda_step(frame, t)                 # start the next phase on this same frame
+        tw.linear.x, tw.angular.z = vx, wz
+        return tw
+    
     def on_side(self, msg, side):
         """Side cameras only count clue boards (and feed the debug window)."""
         small = cv2.resize(self.br.imgmsg_to_cv2(msg, 'bgr8'), (320, 180))
