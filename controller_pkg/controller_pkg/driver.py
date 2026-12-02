@@ -54,17 +54,17 @@ class Driver(Node):
             'sand_look': 0.30,      # aim at the path centre this far ahead (m). Bigger = smoother but cuts corners
             'sand_width': 0.36,     # distance between the two sand lines (m), from the world texture
             'sand_far': 1.5,        # ignore line pixels further ahead than this (m)
-            'sand_height_vertical_max': 0.65,  # ignore line pixels that are higher than this (m) in the image (e.g. the horizon)
+            'sand_height_vertical_max': 0.63,  # ignore line pixels that are higher than this (m) in the image (e.g. the horizon)
             'sand_sat_max': 80,     # line pixels: saturation at most this (lines are whitish, sand is saturated)
             'sand_v_min': 45,       # ... and not dark
             'sand_b_min': 105,      # ... and blue channel at least this (teammate: lines > 105, grass/sand < 100)
-            'sand_bottom': 0.98,    # ignore the image below this fraction of its height (robot's own body shows there)
+            'sand_bottom': 0.85,    # ignore the image below this fraction of its height (robot's own body shows there)
             'sand_min_area': 25,     # blobs smaller than this (px of the 320x180 image) are sand specks
             'sand_min_len': 30,     # ... and blobs must be at least this long (px)
             'sand_max_run': 0.15,   # a line piece wider than this (m) in one slice = running ACROSS the view: skipped
             'sand_outlier': 0.12,   # drop slices more than this (m) off the centre-line fit
             'sand_lost': 0.7,       # s to keep the last steering when the lines vanish
-            'sand_max_thick': 15,   # px (in the 320x180 image): grey regions thicker than this are not lines
+            'sand_max_thick': 0,   # px (in the 320x180 image): grey regions thicker than this are not lines
             'sand_pid_bias': -0.10,  # + = hold the robot right of the path centre (e.g. 0.15), - = left
             'cam_fov': 120.0,       # FRONT camera horizontal FOV (deg) - must match the xacro
             'cam_aspect': 480 / 720,  # front camera image height / width in the xacro (720x480)
