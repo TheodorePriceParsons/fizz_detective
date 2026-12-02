@@ -14,7 +14,6 @@ Teleop MUST be remapped so it doesn't fight this node on /cmd_vel:
 """
 import csv
 import os
-from re import sub
 import time
 
 import cv2
@@ -49,20 +48,25 @@ class Driver(Node):
             'run_time': 0.0,      # send the stop-timer message after this many s (0 = never; Ctrl+C also tries)
             'speed': 0.8, 'kp': 1.2, 'kd': 0.7, 'max_turn': 1.5,   # PID
             'fast_speed': 0.8,    # PID speed once the truck section is done (rest of the course)
-            # SAND: no road colour, the path is marked by two faint light lines. Steer to the middle of them.
-            'sand_speed': 0.3,
-            'sand_kp': 1.2, 'sand_kd': 0.6,
-            'sand_roi': 0.55,     # only look at lines below this fraction of the image height
-            
-            
-            'line_s_max': 60,     # line pixels: low saturation ...
-            'line_v_min': 180,    # ... and bright (sand is S 70-140, V 135-170 in the texture)
-
-            #'line_min_ch': 150,   # RGB: every channel at least this
-            #'line_spread': 50,    # RGB: (max channel - min channel) at most this
-            'line_min_blue':108,
-            'line_min_area': 25,  # blobs smaller than this many pixels (of the 320x180 image) are sand specks, not lines
-            'sand_half': 0.35,    # if only ONE line is visible: keep it this far (fraction of image width) from the centre
+            # SAND: no road colour, the path is marked by two faint light lines (see sand_pid).
+            'sand_speed': 0.3,      # tested in a texture sim: 0.3 works, 0.2 and 0.4 did not
+            'sand_kp': 1.0, 'sand_kd': 0.6,
+            'sand_look': 0.35,      # aim at the path centre this far ahead (m). Bigger = smoother but cuts corners
+            'sand_width': 0.36,     # distance between the two sand lines (m), from the world texture
+            'sand_far': 1.1,        # ignore line pixels further ahead than this (m)
+            'sand_sat_max': 75,     # line pixels: saturation at most this (lines are whitish, sand is saturated)
+            'sand_v_min': 60,       # ... and not dark
+            'sand_b_min': 105,      # ... and blue channel at least this (teammate: lines > 105, grass/sand < 100)
+            'sand_bottom': 0.85,    # ignore the image below this fraction of its height (robot's own body shows there)
+            'sand_min_area': 8,     # blobs smaller than this (px of the 320x180 image) are sand specks
+            'sand_min_len': 20,     # ... and blobs must be at least this long (px)
+            'sand_max_run': 0.12,   # a line piece wider than this (m) in one slice = running ACROSS the view: skipped
+            'sand_outlier': 0.08,   # drop slices more than this (m) off the centre-line fit
+            'sand_lost': 0.7,       # s to keep the last steering when the lines vanish
+            'cam_fov': 120.0,       # FRONT camera horizontal FOV (deg) - must match the xacro
+            'cam_aspect': 480 / 720,  # front camera image height / width in the xacro (720x480)
+            'cam_h': 0.09,          # front camera height above the ground (m)
+            'cam_pitch': 0.0,       # front camera tilt down (deg)
             'sat_max': 40, 'val_min': 50, 'roi': 0.5,              # road mask (roi = top of the part of the image PID looks at; bigger = look closer)
             'roi_bottom': 0.7,    # bottom of the PID strip (fraction of image height). 1.0 = bottom of the image
             'lane_bias': -0.05,     # + = hold the robot right of the road centre (e.g. 0.15), - = left
@@ -335,49 +339,91 @@ class Driver(Node):
         return tw
 
     def sand_pid(self, hsv, frame):
-        """Sand: the path is the same sand texture as everything around it, only marked by two faint
-        light lines. Find line pixels (low saturation + bright) in the lower image, take the left line
-        (pixels left of centre) and the right line (right of centre), steer to the middle between them.
-        Only one visible: hold it sand_half of the width away. None: keep turning the way we were."""
+        """Sand: follow the two faint light lines, worked out on the GROUND (bird's-eye), not in the image.
+        1. Line pixels = whitish (low saturation) AND blue >= sand_b_min, above sand_bottom; keep only big, long blobs.
+        2. Each line pixel -> ground point (m ahead, m left) from the front camera geometry
+           (cam_fov, cam_h, cam_pitch; cam_aspect = image height/width of the camera itself).
+        3. In 5 cm slices ahead: each line piece is either the left line (centre = piece - half width) or
+           the right line (centre = piece + half width). Take the reading closest to where last frame's fit
+           says the centre is. Pieces wider than sand_max_run = a line running ACROSS the view: skipped.
+        4. Straight-line fit of the centre vs distance, steer to the point sand_look m ahead (pure pursuit).
+        Lines lost briefly: keep the last steering for sand_lost s; lost longer: stop and turn slowly."""
         h, w = hsv.shape[:2]
-        y0 = int(h * self.p('sand_roi'))
-        sub = self.clean[y0:].astype(np.int16)           # BGR, 320x180 frame
-        # mx, mn = sub.max(axis=2), sub.min(axis=2)
-        mask = ((sub[..., 0] >= self.p('line_min_blue')) ).astype(np.uint8) * 255
-        # The sand texture has bright specks too: keep only connected blobs big enough to be a line.
+        fx = (w / 2.0) / np.tan(np.radians(self.p('cam_fov')) / 2.0)
+        fy = (h / 2.0) / (self.p('cam_aspect') * np.tan(np.radians(self.p('cam_fov')) / 2.0))
+        horizon = h / 2.0 - fy * np.tan(np.radians(self.p('cam_pitch')))  # image row of the horizon
+        y0 = min(max(int(horizon + fy * self.p('cam_h') / self.p('sand_far')), 0), h - 1)  # rows nearer than sand_far
+        y1 = max(int(h * self.p('sand_bottom')), y0 + 1)  # below this the camera sees the robot's own body
+        sat = cv2.blur(hsv[y0:y1, :, 1], (5, 5))
+        mask = ((sat <= self.p('sand_sat_max')) & (hsv[y0:y1, :, 2] >= self.p('sand_v_min'))
+                & (self.clean[y0:y1, :, 0] >= self.p('sand_b_min'))).astype(np.uint8)  # lines: whitish AND blue >= 105
         n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
-        keep = np.zeros(n, bool)
-        keep[1:] = stats[1:, cv2.CC_STAT_AREA] >= self.p('line_min_area')
-        mask = (keep[labels] * 255).astype(np.uint8)
-        frame[y0:][mask > 0] = (255, 0, 255)  # debug: line pixels in magenta
-        ys, xs = np.nonzero(mask)
-        mid, min_px = w / 2.0, 0.002 * mask.size
-        left, right = xs[xs < mid], xs[xs >= mid]
-        xl = float(np.median(left)) if left.size > min_px else None
-        xr = float(np.median(right)) if right.size > min_px else None
-        half = self.p('sand_half') * w
-        if xl is not None and xr is not None:
-            target = (xl + xr) / 2.0
-        elif xl is not None:
-            target = xl + half
-        elif xr is not None:
-            target = xr - half
-        else:
-            target = None
+        good = ((stats[:, cv2.CC_STAT_AREA] >= self.p('sand_min_area'))
+                & (np.maximum(stats[:, cv2.CC_STAT_WIDTH], stats[:, cv2.CC_STAT_HEIGHT]) >= self.p('sand_min_len')))
+        good[0] = False
+        frame[y0:y1][good[labels]] = (255, 0, 255)  # debug: line pixels in magenta
+        cv2.line(frame, (0, y1), (w, y1), (255, 0, 255), 1)  # debug: bottom of the sand search area
+
+        if not hasattr(self, 'sand_fit'):
+            self.sand_fit, self.sand_seen_t, self.sand_last_turn = (0.0, 0.0), 0.0, 0.0
+        a, b = self.sand_fit
+        half, step = self.p('sand_width') / 2.0, 0.05
+        # all line pixels -> ground points
+        vs, us = np.nonzero(good[labels])
+        vs = vs + y0
+        ok = vs > horizon + 1
+        vs, us = vs[ok].astype(np.float32), us[ok].astype(np.float32)
+        ahead = self.p('cam_h') * fy / (vs - horizon)       # metres in front of the camera
+        left = -(us - w / 2.0) * ahead / fx                 # metres to the left
+        slices = {}  # slice index -> centre estimate
+        k_all = np.floor(ahead / step).astype(int)
+        for s in np.unique(k_all):
+            ls = np.sort(left[k_all == s])
+            d = (s + 0.5) * step
+            runs = np.split(ls, np.nonzero(np.diff(ls) > 0.03)[0] + 1)
+            xs = [float(np.median(r)) for r in runs if r.size >= 2 and r[-1] - r[0] < self.p('sand_max_run')]
+            if not xs:
+                continue
+            pred = a + b * d                                # where the centre should be (last frame's fit)
+            # each line piece is either a left line (centre = x - half) or a right line (centre = x + half):
+            # take whichever reading is closest to the prediction, then average the readings that agree
+            cands = [x - half for x in xs] + [x + half for x in xs]
+            best = min(cands, key=lambda c: abs(c - pred))
+            agree = [c for c in cands if abs(c - best) < 0.06]
+            slices[int(s)] = float(np.mean(agree))
+            for x in xs:
+                cv2.circle(frame, (int(w / 2.0 - x * fx / d), int(horizon + self.p('cam_h') * fy / d)), 2, (0, 255, 255), -1)
+        fs = [(s + 0.5) * step for s in slices]
+        cs = list(slices.values())
+
         tw = Twist()
-        if target is None:  # no lines: creep and keep turning the way we were
-            tw.linear.x = 0.1
-            tw.angular.z = -0.5 * float(np.sign(self.prev_err) or 1.0)
-            return tw
-        err = (target - mid) / mid
-        turn = -(self.p('sand_kp') * err + self.p('sand_kd') * (err - self.prev_err))
-        self.prev_err = err
-        tw.linear.x = self.p('sand_speed')
-        tw.angular.z = float(np.clip(turn, -self.p('max_turn'), self.p('max_turn')))
-        for x in (xl, xr):
-            if x is not None:
-                cv2.line(frame, (int(x), y0), (int(x), h), (0, 255, 255), 1)
-        cv2.circle(frame, (int(target), (y0 + h) // 2), 6, (0, 0, 255), -1)
+        now = self.now()
+        if len(fs) >= 2:
+            fs, cs = np.array(fs), np.array(cs)
+            for _ in range(2):                              # fit, drop slices far off the fit, fit again
+                W = 1.0 / fs                                # closer slices count more
+                A = np.stack([np.ones(len(fs)), fs], axis=1)
+                a, b = np.linalg.lstsq(A * W[:, None], cs * W, rcond=None)[0]
+                ok = np.abs(cs - (a + b * fs)) < self.p('sand_outlier')
+                if ok.all() or ok.sum() < 2:
+                    break
+                fs, cs = fs[ok], cs[ok]
+            self.sand_fit, self.sand_seen_t = (float(a), float(b)), now
+            L, v = self.p('sand_look'), self.p('sand_speed')
+            y = a + b * L                                   # path centre sand_look m ahead (m to the left)
+            tw.linear.x = v
+            tw.angular.z = float(np.clip(self.p('sand_kp') * 2.0 * v * y / (L * L), -self.p('max_turn'), self.p('max_turn')))
+            self.sand_last_turn = tw.angular.z
+            self.prev_err = -y
+            u, vv = w / 2.0 - y * fx / L, horizon + self.p('cam_h') * fy / L
+            if 0 <= u < w and 0 <= vv < h:
+                cv2.circle(frame, (int(u), int(vv)), 5, (0, 0, 255), -1)  # debug: aim point
+        elif now - self.sand_seen_t < self.p('sand_lost'):  # lost for a moment: keep going the same way, slower
+            tw.linear.x = 0.5 * self.p('sand_speed')
+            tw.angular.z = self.sand_last_turn
+        else:  # lost: stop and turn slowly the way we were turning
+            tw.angular.z = 0.5 * float(np.sign(self.sand_last_turn) or 1.0)
+            self.sand_fit = (0.0, 0.0)
         return tw
 
     def vehicle_ahead(self, hsv, frame):
