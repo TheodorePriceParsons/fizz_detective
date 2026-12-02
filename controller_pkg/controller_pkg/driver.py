@@ -47,7 +47,7 @@ class Driver(Node):
             # score tracker
             'team': 'TeamName', 'password': 'pass',
             'run_time': 0.0,      # send the stop-timer message after this many s (0 = never; Ctrl+C also tries)
-            'speed': 0.8, 'kp': 1.2, 'kd': 0.6, 'max_turn': 1.5,   # PID
+            'speed': 0.8, 'kp': 1.2, 'kd': 0.7, 'max_turn': 1.5,   # PID
             'fast_speed': 0.8,    # PID speed once the truck section is done (rest of the course)
             # SAND: no road colour, the path is marked by two faint light lines. Steer to the middle of them.
             'sand_speed': 0.3,
@@ -65,7 +65,7 @@ class Driver(Node):
             'sand_half': 0.35,    # if only ONE line is visible: keep it this far (fraction of image width) from the centre
             'sat_max': 40, 'val_min': 50, 'roi': 0.5,              # road mask (roi = top of the part of the image PID looks at; bigger = look closer)
             'roi_bottom': 0.7,    # bottom of the PID strip (fraction of image height). 1.0 = bottom of the image
-            'lane_bias': 0.0,     # + = hold the robot right of the road centre (e.g. 0.15), - = left
+            'lane_bias': -0.05,     # + = hold the robot right of the road centre (e.g. 0.15), - = left
             'strip': 0.85,        # line detection only looks below this fraction of the image height
             'line_frac': 0.05,    # fraction of that strip that must be line-coloured to count
             'sections': ['pid', 'sand'],  # mode before 1st purple line, after 1st, ... ('pid', 'sand' or 'teleop')
@@ -104,9 +104,9 @@ class Driver(Node):
             'shift_turn': 0.2,
             'shift_straight': 0.5,
             'shift_speed': 0.3,
-            'shift_rot': 0.3,       # then spin in place this many seconds (+ = LEFT, - = right) to face the truck loop
-            'rot_speed': 1.0,       #   spin rate (rad/s)
-            'truck_go_delay': 1.0,  # after first seeing the truck, wait this long (let it get ahead) before turning
+            'shift_rot': 0.15,       # then spin in place this many seconds (+ = LEFT, - = right) to face the truck loop
+            'rot_speed': 2.0,       #   spin rate (rad/s)
+            'truck_go_delay': 0.5,  # after first seeing the truck, wait this long (let it get ahead) before turning
             # Board avoidance (front camera): a big blue board frame low in the image = about to hit it.
             'avoid_frac': 0.04,     # blue blob must cover this fraction of the front image
             'avoid_gain': 1.2,      # extra turn rate (rad/s) away from the board
