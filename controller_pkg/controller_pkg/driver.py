@@ -14,6 +14,7 @@ Teleop MUST be remapped so it doesn't fight this node on /cmd_vel:
 """
 import csv
 import os
+from re import sub
 import time
 
 import cv2
@@ -46,14 +47,20 @@ class Driver(Node):
             # score tracker
             'team': 'TeamName', 'password': 'pass',
             'run_time': 0.0,      # send the stop-timer message after this many s (0 = never; Ctrl+C also tries)
-            'speed': 0.3, 'kp': 1.2, 'kd': 0.6, 'max_turn': 1.5,   # PID
+            'speed': 0.5, 'kp': 1.2, 'kd': 0.6, 'max_turn': 1.5,   # PID
             'fast_speed': 0.6,    # PID speed once the truck section is done (rest of the course)
             # SAND: no road colour, the path is marked by two faint light lines. Steer to the middle of them.
             'sand_speed': 0.3,
             'sand_kp': 1.2, 'sand_kd': 0.6,
             'sand_roi': 0.55,     # only look at lines below this fraction of the image height
+            
+            
             'line_s_max': 60,     # line pixels: low saturation ...
             'line_v_min': 180,    # ... and bright (sand is S 70-140, V 135-170 in the texture)
+
+            #'line_min_ch': 150,   # RGB: every channel at least this
+            #'line_spread': 50,    # RGB: (max channel - min channel) at most this
+            'line_min_blue':108,
             'line_min_area': 25,  # blobs smaller than this many pixels (of the 320x180 image) are sand specks, not lines
             'sand_half': 0.35,    # if only ONE line is visible: keep it this far (fraction of image width) from the centre
             'sat_max': 40, 'val_min': 50, 'roi': 0.6,              # road mask (roi = top of the part of the image PID looks at; bigger = look closer)
@@ -76,25 +83,25 @@ class Driver(Node):
             'veh_clear': 1.0,     # box must stay clear this long (s) before driving on
             'veh_max_wait': 10.0, # never sit in WAIT_VEHICLE longer than this
             # pedestrian (robot is stopped at the crosswalk, so moving pixels = pedestrian)
-            'ped_min_area': 0.002,  # moving blob must cover this fraction of the image to count as the pedestrian
-            'ped_center': 0.5,      # where 'in front of the robot' is, as a fraction of image width (0 = left edge, 0.5 = centre)
-            'ped_side': 0.2,        # 'middle' band half-width (fraction of image width): inside = in front of the robot
+            'ped_min_area': 0.0007,  # moving blob must cover this fraction of the image to count as the pedestrian
+            'ped_center': 0.25,      # where 'in front of the robot' is, as a fraction of image width (0 = left edge, 0.5 = centre)
+            'ped_side': 0.1,        # 'middle' band half-width (fraction of image width): inside = in front of the robot
             # clue boards (blue frame) as landmarks
-            'board_frac': 0.02,     # blue must cover this fraction of a SIDE camera image for a board to count as 'passing'
+            'board_frac': 0.03,     # blue must cover this fraction of a SIDE camera image for a board to count as 'passing'
             'side_cams': True,      # count boards with the left/right cameras (False = old front-camera counting)
             'board_on': 2,          # frames in a row the board must be seen (fewer = still counts at high speed)
             'board_gap': 1.5,       # ignore any new board for this many seconds after counting one (stops double counts)
             'board_alternate': False,  # True = next board must be on the OTHER side from the last one
             # truck: wait at the T junction, then follow it
             'truck_after_board': 3, # start waiting for the truck once this many boards have gone by (0 = never)
-            'truck_delay': 0.0,     # seconds of PID after that board before stopping (creep up to the T)
+            'truck_delay': 0.5,     # seconds of PID after that board before stopping (creep up to the T)
             'truck_wait_max': 25.0, # give up waiting for the truck after this (one truck lap is ~14 s)
             # SHIFT: sidestep right after board 3, before stopping to wait for the truck.
             # Turn out for shift_turn s, straight for shift_straight s, turn back for shift_turn s.
             # (Tried speeding these up x1.5: the robot skids more and hit board 3. Keep them slow.)
-            'shift_ang': -1.0,      # + = shift LEFT, - = shift RIGHT (0 = no shift)
-            'shift_turn': 0.7,
-            'shift_straight': 0.8,
+            'shift_ang': 0,      # + = shift LEFT, - = shift RIGHT (0 = no shift)
+            'shift_turn': 0.2,
+            'shift_straight': 0.5,
             'shift_speed': 0.3,
             'shift_rot': 0.3,       # then spin in place this many seconds (+ = LEFT, - = right) to face the truck loop
             'rot_speed': 1.0,       #   spin rate (rad/s)
@@ -206,6 +213,8 @@ class Driver(Node):
         t = self.now()
         raw = self.br.imgmsg_to_cv2(msg, 'bgr8')
         frame = cv2.resize(raw, (320, 180))
+        self.clean = frame.copy()
+
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
         purple = self.colour_frac(hsv, PURPLE, self.p('strip')) > self.p('line_frac')
         self.red_frac = self.colour_frac(hsv, RED, self.p('red_strip'))
@@ -323,8 +332,9 @@ class Driver(Node):
         Only one visible: hold it sand_half of the width away. None: keep turning the way we were."""
         h, w = hsv.shape[:2]
         y0 = int(h * self.p('sand_roi'))
-        sub = hsv[y0:]
-        mask = ((sub[..., 1] <= self.p('line_s_max')) & (sub[..., 2] >= self.p('line_v_min'))).astype(np.uint8) * 255
+        sub = self.clean[y0:].astype(np.int16)           # BGR, 320x180 frame
+        # mx, mn = sub.max(axis=2), sub.min(axis=2)
+        mask = ((sub[..., 0] >= self.p('line_min_blue')) ).astype(np.uint8) * 255
         # The sand texture has bright specks too: keep only connected blobs big enough to be a line.
         n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
         keep = np.zeros(n, bool)
